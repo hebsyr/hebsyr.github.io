@@ -6,7 +6,7 @@ name: Build Android app and PC folder
 on:
   push:
     branches: [main]
-    paths: ['Combined Dictionary.html', '.github/workflows/apk.yml']
+    paths: ['Combined Dictionary*.html', '.github/workflows/apk.yml']
   workflow_dispatch:
 
 permissions:
@@ -17,6 +17,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # an upload from the browser may be named "Combined Dictionary (5).html":
+      # keep the newest one as "Combined Dictionary.html" and remove the others
+      - name: Tidy the dictionary file name
+        run: |
+          set -e
+          newest=""; best=0
+          for f in Combined\ Dictionary*.html; do
+            t=$(git log -1 --format=%ct -- "$f"); t=${t:-0}
+            if [ "$t" -ge "$best" ]; then best=$t; newest="$f"; fi
+          done
+          echo "newest: $newest"
+          if [ "$newest" != "Combined Dictionary.html" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898728+github-actions[bot]@users.noreply.github.com"
+            cp "$newest" /tmp/new.html
+            for f in Combined\ Dictionary*.html; do git rm -q "$f"; done
+            cp /tmp/new.html "Combined Dictionary.html"
+            git add "Combined Dictionary.html"
+            git commit -q -m "Use the newest upload as Combined Dictionary.html"
+            git push
+          fi
 
       - uses: actions/setup-java@v4
         with:
