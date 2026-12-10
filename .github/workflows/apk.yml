@@ -1,0 +1,249 @@
+name: Build Android app and PC folder
+
+# Builds the offline Android app (قاموس مجمع) and the offline PC folder from
+# "Combined Dictionary.html" and publishes both in one release.
+# Runs after every change to the dictionary file, or by hand from the Actions tab.
+on:
+  push:
+    branches: [main]
+    paths: ['Combined Dictionary.html', '.github/workflows/apk.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Write the Android project and PC folder
+        env:
+          DICT_KEYSTORE: ${{ secrets.DICT_KEYSTORE }}
+        run: |
+          set -e
+          V=${GITHUB_RUN_NUMBER}
+          echo "VERSION=1.0.$V" >> "$GITHUB_ENV"
+          P=/tmp/app; A=$P/app/src/main; J=$A/java/io/github/hebsyr
+          mkdir -p $J $A/assets/site $A/res/values out
+          cp "Combined Dictionary.html" $A/assets/site/index.html
+
+          # icons (Android + PC) from the icon embedded in the page
+          pip install --quiet pillow
+          python3 - "Combined Dictionary.html" "$A/res" <<'PY'
+          import sys, os, re, base64, io, shutil
+          from PIL import Image
+          s = open(sys.argv[1], encoding='utf-8').read(500000)
+          m = re.search(r'rel="icon"[^>]*href="data:image/\w+;base64,([^"]+)"', s)
+          im = Image.open(io.BytesIO(base64.b64decode(m.group(1)))).convert('RGBA')
+          for d, z in (('mdpi', 48), ('hdpi', 72), ('xhdpi', 96), ('xxhdpi', 144), ('xxxhdpi', 192)):
+              os.makedirs(f'{sys.argv[2]}/mipmap-{d}', exist_ok=True)
+              im.resize((z, z), Image.LANCZOS).save(f'{sys.argv[2]}/mipmap-{d}/ic_launcher.png')
+          pc = 'pc/Combined Dictionary'
+          os.makedirs(pc, exist_ok=True)
+          shutil.copy(sys.argv[1], f'{pc}/Combined Dictionary.html')
+          im.resize((256, 256), Image.LANCZOS).save(f'{pc}/icon.ico', sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+          im.save(f'{pc}/icon.png')
+          bat = ('@echo off\r\n'
+                 'cd /d "%~dp0"\r\n'
+                 'powershell -NoProfile -ExecutionPolicy Bypass -Command "$w=New-Object -ComObject WScript.Shell; '
+                 "$s=$w.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\Combined Dictionary.lnk'); "
+                 "$s.TargetPath='%~dp0Combined Dictionary.html'; $s.WorkingDirectory='%~dp0'; "
+                 "$s.IconLocation='%~dp0icon.ico'; $s.Save()\"\r\n"
+                 'echo The shortcut "Combined Dictionary" is now on your desktop.\r\n'
+                 'pause\r\n')
+          open(f'{pc}/Create desktop shortcut.bat', 'w', newline='').write(bat)
+          PY
+          (cd pc && zip -qr "../out/Combined-Dictionary-PC.zip" "Combined Dictionary")
+
+          cat > $P/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'CombinedDictionary'
+          include ':app'
+          EOF
+          echo "plugins { id 'com.android.application' version '8.5.2' apply false }" > $P/build.gradle
+          printf 'android.useAndroidX=true\norg.gradle.jvmargs=-Xmx3g\n' > $P/gradle.properties
+
+          # signing key: repository secret DICT_KEYSTORE ("password:base64") if set, otherwise a new key
+          if [ -n "$DICT_KEYSTORE" ]; then
+            KS_PASS="${DICT_KEYSTORE%%:*}"; echo "::add-mask::$KS_PASS"
+            echo "${DICT_KEYSTORE#*:}" | base64 -d > $P/app/dict.keystore
+          else
+            KS_PASS=hebsyrdict
+            keytool -genkeypair -keystore $P/app/dict.keystore -alias dict -keyalg RSA -keysize 2048 -validity 10000 -storepass $KS_PASS -keypass $KS_PASS -dname "CN=hebsyr"
+          fi
+          echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+
+          cat > $P/app/build.gradle <<EOF
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'io.github.hebsyr'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'io.github.hebsyr'
+              minSdk 21
+              targetSdk 34
+              versionCode $V
+              versionName '1.0.$V'
+            }
+            signingConfigs {
+              release {
+                storeFile file('dict.keystore')
+                storePassword System.getenv('KS_PASS')
+                keyAlias 'dict'
+                keyPassword System.getenv('KS_PASS')
+              }
+            }
+            buildTypes { release { minifyEnabled false; signingConfig signingConfigs.release } }
+            aaptOptions { noCompress 'html' }
+            lint { checkReleaseBuilds false; abortOnError false }
+          }
+          EOF
+
+          cat > $A/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher"
+                android:roundIcon="@mipmap/ic_launcher" android:theme="@style/AppTheme"
+                android:supportsRtl="true" android:allowBackup="true" android:largeHeap="true">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:windowSoftInputMode="adjustResize"
+                  android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > $A/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources><string name="app_name">قاموس مجمع</string></resources>
+          EOF
+
+          cat > $A/res/values/styles.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+            <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+              <item name="android:statusBarColor">#1c1a17</item>
+              <item name="android:windowBackground">@android:color/white</item>
+            </style>
+          </resources>
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package io.github.hebsyr;
+
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import java.util.HashMap;
+
+          /** Shows the dictionary from the app's own files, as if it were https://hebsyr.github.io/ */
+          public class MainActivity extends Activity {
+            static final String HOST = "hebsyr.github.io";
+            WebView web;
+
+            public class Bridge {
+              @JavascriptInterface public void copy(final String t) {
+                runOnUiThread(new Runnable() { public void run() {
+                  ((ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("text", t));
+                }});
+              }
+            }
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              web = new WebView(this);
+              web.setBackgroundColor(Color.WHITE);
+              setContentView(web);
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setTextZoom(100);
+              web.addJavascriptInterface(new Bridge(), "AndroidBridge");
+              web.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  Uri u = r.getUrl();
+                  if (!HOST.equals(u.getHost())) return null;
+                  String p = u.getPath();
+                  if (p == null || p.equals("/") || p.isEmpty()) p = "/index.html";
+                  try {
+                    return new WebResourceResponse(p.endsWith(".html") ? "text/html" : "application/octet-stream", "utf-8", 200, "OK", new HashMap<String, String>(), getAssets().open("site" + Uri.decode(p)));
+                  } catch (Exception e) {
+                    return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", new HashMap<String, String>(), null);
+                  }
+                }
+                @Override public void onPageFinished(WebView v, String url) {
+                  v.evaluateJavascript("try{Object.defineProperty(navigator,'clipboard',{value:{writeText:function(t){AndroidBridge.copy(String(t));return Promise.resolve();}},configurable:true});}catch(e){}", null);
+                }
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  Uri u = r.getUrl();
+                  if (HOST.equals(u.getHost())) return false;
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (ActivityNotFoundException e) { }
+                  return true;
+                }
+              });
+              if (b != null) web.restoreState(b); else web.loadUrl("https://" + HOST + "/index.html");
+            }
+
+            @Override protected void onSaveInstanceState(Bundle o) { super.onSaveInstanceState(o); web.saveState(o); }
+
+            @Override public void onBackPressed() { if (web.canGoBack()) web.goBack(); else super.onBackPressed(); }
+          }
+          EOF
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build APK
+        working-directory: /tmp/app
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Name the files
+        run: |
+          cp /tmp/app/app/build/outputs/apk/release/app-release.apk "out/Combined-Dictionary-v${VERSION}.apk"
+          ls -la out
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-v${{ env.VERSION }}
+          name: قاموس مجمع – v${{ env.VERSION }}
+          make_latest: true
+          body: |
+            «قاموس مجمع» – عبري، سرياني، قبطي، يوناني – يعمل بدون إنترنت.
+            • Combined-Dictionary-v${{ env.VERSION }}.apk: تطبيق أندرويد، حمّله وثبّته.
+            • Combined-Dictionary-PC.zip: نسخة الكمبيوتر – فك الضغط ثم شغّل «Create desktop shortcut.bat» لعمل اختصار على سطح المكتب.
+            الموقع: https://hebsyr.github.io
+          files: |
+            out/Combined-Dictionary-v${{ env.VERSION }}.apk
+            out/Combined-Dictionary-PC.zip
+
+      - name: Keep only the newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | grep '^apk-v' | grep -vx "apk-v${VERSION}" | while read t; do gh release delete "$t" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag; done || true
